@@ -90,3 +90,7 @@ The clique-search timing table (Appendix F) is written to:
 ```text
 data/{code_task}_clique_timing_r{rounds}/clique_timing.md
 ```
+
+## License
+
+[MIT](LICENSE)
