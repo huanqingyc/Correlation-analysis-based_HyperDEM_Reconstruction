@@ -127,6 +127,7 @@ def _ca_to_json_serializable(ca_results):
     out["given_gpu_time_list"] = ca_results.get("given_gpu_time_list", [])
     out["infer_cpu_time_list"] = ca_results.get("infer_cpu_time_list", [])
     out["infer_gpu_time_list"] = ca_results.get("infer_gpu_time_list", [])
+    out["infer_clique_search_cpu_time_list"] = ca_results.get("infer_clique_search_cpu_time_list", [])
     return out
 
 
@@ -155,6 +156,7 @@ def _ca_from_json_serializable(data):
     out["given_gpu_time_list"] = data.get("given_gpu_time_list", [])
     out["infer_cpu_time_list"] = data.get("infer_cpu_time_list", [])
     out["infer_gpu_time_list"] = data.get("infer_gpu_time_list", [])
+    out["infer_clique_search_cpu_time_list"] = data.get("infer_clique_search_cpu_time_list", [])
     return out
 
 

@@ -3,6 +3,7 @@
 
 import itertools
 import math
+import time
 from typing import FrozenSet, Tuple
 
 import numpy as np
@@ -47,6 +48,14 @@ def search_potential_hyperedges(p_ij, max_order):
                 hyperedges[k - 1].add(frozenset(comb))
 
     return hyperedges
+
+
+def search_potential_hyperedges_timed(p_ij, max_order):
+    """Run clique search and return (hyperedges, cpu_time_sec)."""
+    cpu_start = time.process_time()
+    hyperedges = search_potential_hyperedges(p_ij, max_order)
+    cpu_time_sec = time.process_time() - cpu_start
+    return hyperedges, cpu_time_sec
 
 
 def cal_p( f_list: list, hyperedge_list: list, mode: str = "given_dem_topology", eps: Tuple[float, float] = (1e-4, 1e-5), correct_in_step: bool = True,
@@ -99,6 +108,7 @@ def cal_multi_body_correlations(
     eps: Tuple[float, float] = (1e-4, 1e-5),
     correct_in_step: bool = True,
     batch_shots: int = 100000,
+    return_stats: bool = False,
 ) -> Tuple[list, list]:
     """
     Compute multi-body correlations. Two modes controlled by mode.
@@ -114,9 +124,11 @@ def cal_multi_body_correlations(
         eps: (eps_1d, eps_2d+) Pruning thresholds, effective only in inference mode
         correct_in_step: Whether to correct w>1 at each step, given_dem mode only
         batch_shots: Shots per batch for correlation analysis
+        return_stats: Whether to return timing metadata for internal stages
     Returns:
         (p_list, hyperedge_list): Per-order correlations and hyperedge list
     """
+    stats = {"clique_search_cpu_time": 0.0}
     if mode == "inference":
         _, num_dets = detection_events.shape
         p_ij, hyperedge_2d = pair_correlations_inference(detection_events, device, eps=eps[1])
@@ -125,7 +137,8 @@ def cal_multi_body_correlations(
             hyperedge_2d,
         ]
         if max_order > 2:
-            high_order = search_potential_hyperedges(p_ij, max_order)
+            high_order, clique_search_cpu_time = search_potential_hyperedges_timed(p_ij, max_order)
+            stats["clique_search_cpu_time"] = clique_search_cpu_time
             hyperedge_list.extend(high_order[2:max_order])
     else:
         if hyperedge_list is None:
@@ -138,6 +151,8 @@ def cal_multi_body_correlations(
         eps=eps,
         correct_in_step=correct_in_step,
     )
+    if return_stats:
+        return p_list, hyperedge_list, stats
     return p_list, hyperedge_list
 
 

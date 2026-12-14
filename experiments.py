@@ -11,7 +11,11 @@ import os
 
 import stim
 
-from inference_with_correlation_analysis import cal_multi_body_correlations
+from inference_with_correlation_analysis import (
+    cal_multi_body_correlations,
+    pair_correlations_inference,
+    search_potential_hyperedges_timed,
+)
 from decoding import (
     create_dem_from_analysis,
     decode_with_belief_matching,
@@ -167,11 +171,12 @@ def run_correlation_analysis(
     infer_probs_list = []
     infer_cpu_time_list = []
     infer_gpu_time_list = []
+    infer_clique_search_cpu_time_list = []
     extra_edges = []
     has_extra = []
     if "inference" in CA_mode:
         for sa in shots_analysis_list:
-            (p_infer, _), cpu_t, gpu_t = _measure_cpu_gpu_time(
+            (p_infer, _, infer_stats), cpu_t, gpu_t = _measure_cpu_gpu_time(
                 device,
                 lambda s=sa: cal_multi_body_correlations(
                     dets_analysis[:s],
@@ -180,11 +185,13 @@ def run_correlation_analysis(
                     device=device,
                     eps=inference_eps,
                     batch_shots=batch_shots,
+                    return_stats=True,
                 ),
             )
             infer_probs = {k: v for d in p_infer for k, v in d.items()}
             infer_cpu_time_list.append(cpu_t)
             infer_gpu_time_list.append(gpu_t)
+            infer_clique_search_cpu_time_list.append(infer_stats.get("clique_search_cpu_time", 0.0))
             print("inference correlation analysis completed.")
             infer_probs_list.append(infer_probs)
         for i, infer_probs in enumerate(infer_probs_list):
@@ -197,6 +204,7 @@ def run_correlation_analysis(
         infer_probs_list = [{} for _ in range(n_shots)]
         infer_cpu_time_list = list(empty_list)
         infer_gpu_time_list = list(empty_list)
+        infer_clique_search_cpu_time_list = list(empty_list)
         extra_edges = [set() for _ in range(n_shots)]
         has_extra = [False] * n_shots
 
@@ -256,6 +264,7 @@ def run_correlation_analysis(
         "given_gpu_time_list": given_gpu_time_list,
         "infer_cpu_time_list": infer_cpu_time_list,
         "infer_gpu_time_list": infer_gpu_time_list,
+        "infer_clique_search_cpu_time_list": infer_clique_search_cpu_time_list,
     }
     if _is_cuda_device(device):
         import torch
@@ -284,6 +293,7 @@ def run_correlation_analysis(
             "given_gpu_time_list": [given_gpu_time_list[i]],
             "infer_cpu_time_list": [infer_cpu_time_list[i]],
             "infer_gpu_time_list": [infer_gpu_time_list[i]],
+            "infer_clique_search_cpu_time_list": [infer_clique_search_cpu_time_list[i]],
         }
 
         ca_json_path = os.path.join(out_dir, "correlation.json")
@@ -297,6 +307,7 @@ def run_correlation_analysis(
         given_gpu = given_gpu_time_list[i]
         infer_cpu = infer_cpu_time_list[i]
         infer_gpu = infer_gpu_time_list[i]
+        infer_clique_cpu = infer_clique_search_cpu_time_list[i]
         with open(ca_txt_path, "w", encoding="utf-8") as f:
             f.write("=" * 90 + "\n")
             f.write("Correlation Analysis: Ideal vs Given vs Inference\n")
@@ -306,6 +317,7 @@ def run_correlation_analysis(
             f.write(f"Correlation analysis timing:\n")
             f.write(f"  Given DEM:   CPU core time: {given_cpu:.4f}s, GPU runtime: {given_gpu:.4f}s\n")
             f.write(f"  Inference:   CPU core time: {infer_cpu:.4f}s, GPU runtime: {infer_gpu:.4f}s\n")
+            f.write(f"  Inference clique search CPU core time: {infer_clique_cpu:.4f}s\n")
             f.write(f"Ideal hyperedges: {len(ideal_set)}\n\n")
             f.write(f"correlation analysis with {sa} shots\n")
             f.write("\n" + "=" * 90 + "\n")
@@ -624,6 +636,89 @@ def run_decode(
                 f.write("Infer hyperedges: -, extra edges: -      \n")
 
     return ler_paths
+
+
+def run_clique_timing(
+    sweep,
+    rounds=5,
+    p_circuit=0.001,
+    max_order=4,
+    inference_eps=(1.6e-4, 3e-5),
+    code_task="surface_code:rotated_memory_x",
+    device="cpu",
+    base_dir="data",
+):
+    """Time the clique-search stage of the inference mode, output to a markdown table.
+
+    Only the clique search is timed, once per (shots, distance, seed). The CPU core time
+    depends on the machine and on the statistical fluctuations of the samples. Memory
+    grows as shots * num_detectors.
+
+    Args:
+        sweep: [(distances, shots, seeds), ...]. The times of each (shots, distance)
+            setting are averaged over its seeds
+        rounds, p_circuit, code_task: Circuit params
+        max_order, inference_eps: Correlation analysis params
+        device: Compute device for the pair correlations, default "cpu"
+        base_dir: Output root dir, default "data", table written to
+            data/{code_task}_clique_timing_r{rounds}/clique_timing.md
+
+    Returns:
+        dict: {shots: {distance: (num_dets, cpu_time_list)}}
+    """
+    results = {}
+    for distances, shots, seeds in sweep:
+        for distance in distances:
+            # shots=0: only the circuit is needed, the samples below are drawn with explicit seeds
+            circuit, _, _, num_dets = generate_test_circuit(
+                distance=distance,
+                rounds=rounds,
+                shots=0,
+                code_task=code_task,
+                after_clifford_depolarization=p_circuit,
+                before_round_data_depolarization=p_circuit,
+                before_measure_flip_probability=p_circuit,
+                after_reset_flip_probability=p_circuit,
+            )
+            cpu_time_list = []
+            for seed in seeds:
+                dets = circuit.compile_detector_sampler(seed=seed).sample(shots=shots)
+                p_ij, _ = pair_correlations_inference(dets, device, eps=inference_eps[1])
+                del dets
+                _, cpu_time_sec = search_potential_hyperedges_timed(p_ij, max_order)
+                cpu_time_list.append(cpu_time_sec)
+                print(f"shots={shots}, d={distance}, seed={seed}: CPU core time {cpu_time_sec:.4f}s")
+            results.setdefault(shots, {})[distance] = (num_dets, cpu_time_list)
+            print(f"Clique search timing finished for shots={shots}, d={distance}.")
+
+    distances_all = sorted({d for by_distance in results.values() for d in by_distance})
+    lines = [
+        "# Clique-search CPU core time (seconds), averaged over runs",
+        "",
+        f"- code_task: `{code_task}`",
+        f"- rounds: `{rounds}`",
+        f"- p_circuit: `{p_circuit}`",
+        f"- max_order: `{max_order}`",
+        f"- inference_eps: `{inference_eps}`",
+        f"- pair_inference_device: `{device}`",
+        "",
+        "| Shots | " + " | ".join(f"d={d}" for d in distances_all) + " |",
+        "| --- |" + " ---:|" * len(distances_all),
+    ]
+    for shots in sorted(results):
+        cells = []
+        for d in distances_all:
+            times = results[shots].get(d, (0, []))[1]
+            cells.append(f"{sum(times) / len(times):.6f}" if times else "-")
+        lines.append(f"| {shots} | " + " | ".join(cells) + " |")
+
+    out_dir = os.path.join(base_dir, f"{code_task.replace(':', '_')}_clique_timing_r{rounds}")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "clique_timing.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    print("Clique search timing table saved.")
+    return results
 
 
 if __name__ == "__main__":
